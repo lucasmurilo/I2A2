@@ -1,11 +1,18 @@
-
 from accounting_agent.llm.client import criar_llm
 
-llm = criar_llm()
 
-resposta = llm.invoke(
-    "Explique em uma frase o que é uma partida dobrada."
-)
+def test_cliente_gemini_responde():
+    # Arrange: cria o cliente do modelo
+    llm = criar_llm()
 
-print("Resposta do Gemini:")
-print(resposta.content)
+    # Act: envia uma pergunta ao Gemini
+    resposta = llm.invoke(
+        "Explique em uma frase o que é uma partida dobrada."
+    )
+
+    # Assert: verifica se o modelo retornou conteúdo
+    assert resposta is not None
+    assert resposta.content
+
+    print("\nResposta do Gemini:")
+    print(resposta.content)
