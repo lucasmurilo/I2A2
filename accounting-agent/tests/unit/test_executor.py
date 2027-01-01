@@ -238,3 +238,162 @@ def test_executor_interrompe_apos_limite_de_erros_transitorios():
     assert resultado.status == "error"
     assert tentativas["quantidade"] == 3
     assert resultado.tool_call_id == "call_retry_2"
+
+
+def test_executor_respeita_limite_de_iteracoes():
+    modelo = ModeloSimulado([
+        AIMessage(
+            content="",
+            tool_calls=[{
+                "name": "consultar_plano_de_contas",
+                "args": {"termo": "aluguel"},
+                "id": "call_limite_1",
+            }],
+        ),
+        AIMessage(
+            content="",
+            tool_calls=[{
+                "name": "consultar_plano_de_contas",
+                "args": {"termo": "bancos"},
+                "id": "call_limite_2",
+            }],
+        ),
+    ])
+
+    resultado = executar_agente(
+        descricao="Pagar aluguel de R$ 2.500,00.",
+        plano=criar_plano(),
+        modelo=modelo,
+        max_iteracoes=2,
+        espera=0,
+    )
+
+    assert resultado["status"] == "interrompido"
+    assert resultado["motivo"] == "limite_de_iteracoes"
+    assert resultado["voltas"] == 2
+    assert resultado["lancamento"] is None
+    assert len(resultado["eventos"]) == 2
+
+
+def test_executor_interrompe_apos_erros_consecutivos():
+    modelo = ModeloSimulado([
+        AIMessage(
+            content="",
+            tool_calls=[{
+                "name": "ferramenta_inexistente",
+                "args": {},
+                "id": "call_erro_loop_1",
+            }],
+        ),
+        AIMessage(
+            content="",
+            tool_calls=[{
+                "name": "outra_ferramenta_inexistente",
+                "args": {},
+                "id": "call_erro_loop_2",
+            }],
+        ),
+    ])
+
+    resultado = executar_agente(
+        descricao="Pagar aluguel de R$ 2.500,00.",
+        plano=criar_plano(),
+        modelo=modelo,
+        max_erros=2,
+        espera=0,
+    )
+
+    assert resultado["status"] == "interrompido"
+    assert resultado["motivo"] == "erros_repetidos"
+    assert resultado["voltas"] == 2
+    assert resultado["lancamento"] is None
+    assert len(resultado["eventos"]) == 2
+
+    assert all(
+        evento["status"] == "error"
+        for evento in resultado["eventos"]
+    )
+
+
+def test_executor_recupera_apos_erro_de_ferramenta():
+    modelo = ModeloSimulado([
+        # Iteração 1: modelo solicita ferramenta inexistente.
+        AIMessage(
+            content="",
+            tool_calls=[{
+                "name": "ferramenta_inexistente",
+                "args": {},
+                "id": "call_recuperacao_1",
+            }],
+        ),
+
+        # Iteração 2: modelo corrige e consulta aluguel.
+        AIMessage(
+            content="",
+            tool_calls=[{
+                "name": "consultar_plano_de_contas",
+                "args": {"termo": "aluguel"},
+                "id": "call_recuperacao_2",
+            }],
+        ),
+
+        # Iteração 3: consulta conta bancária.
+        AIMessage(
+            content="",
+            tool_calls=[{
+                "name": "consultar_plano_de_contas",
+                "args": {"termo": "bancos"},
+                "id": "call_recuperacao_3",
+            }],
+        ),
+
+        # Iteração 4: registra o lançamento.
+        AIMessage(
+            content="",
+            tool_calls=[{
+                "name": "registrar_lancamento",
+                "args": {
+                    "conta_debito": "4.1.2",
+                    "conta_credito": "1.1.2",
+                    "valor": "2500.00",
+                    "historico": (
+                        "Pagamento do aluguel de novembro de 2026"
+                    ),
+                },
+                "id": "call_recuperacao_4",
+            }],
+        ),
+
+        # Iteração 5: modelo apresenta resposta final.
+        AIMessage(
+            content="Lançamento registrado com sucesso."
+        ),
+    ])
+
+    resultado = executar_agente(
+        descricao=(
+            "Paguei o aluguel do escritório referente a novembro "
+            "de 2026, no valor de R$ 2.500,00, por transferência."
+        ),
+        plano=criar_plano(),
+        modelo=modelo,
+        max_erros=2,
+        espera=0,
+    )
+
+    assert resultado["status"] == "concluido"
+    assert resultado["motivo"] == "lancamento_confirmado"
+    assert resultado["voltas"] == 5
+
+    assert resultado["lancamento"]["status"] == "registrado"
+    assert resultado["lancamento"]["debito"]["codigo"] == "4.1.2"
+    assert resultado["lancamento"]["credito"]["codigo"] == "1.1.2"
+
+    # O primeiro evento registra a falha.
+    assert resultado["eventos"][0]["status"] == "error"
+
+    # As chamadas seguintes demonstram a recuperação.
+    assert all(
+        evento["status"] == "success"
+        for evento in resultado["eventos"][1:]
+    )
