@@ -1,9 +1,16 @@
 
 from langchain_core.messages import AIMessage
+from langchain_core.tools import tool
 
-from accounting_agent.agents.executor import executar_agente
+from accounting_agent.agents.executor import (
+    executar_agente,
+    executar_com_seguranca,
+)
 from accounting_agent.agents.schemas import PlanoOperacao
-
+from accounting_agent.tools.langchain_tools import (
+    FERRAMENTAS,
+    ErroTransitorio,
+)
 
 class ModeloSimulado:
     """Modelo de teste que devolve respostas previamente definidas."""
@@ -112,3 +119,122 @@ def test_executor_impede_registro_sem_consultar_contas():
     assert "ainda não foram consultadas" in (
         resultado["eventos"][0]["resultado"]
     )
+
+def test_executor_identifica_ferramenta_inexistente():
+    chamada = {
+        "name": "ferramenta_inexistente",
+        "args": {},
+        "id": "call_erro_1",
+    }
+
+    resultado = executar_com_seguranca(
+        chamada=chamada,
+        ferramentas=FERRAMENTAS,
+        contas_consultadas=set(),
+        espera=0,
+    )
+
+    assert resultado.status == "error"
+
+def test_executor_identifica_argumentos_invalidos():
+    chamada = {
+        "name": "consultar_plano_de_contas",
+        "args": {},
+        "id": "call_erro_2",
+    }
+
+    resultado = executar_com_seguranca(
+        chamada=chamada,
+        ferramentas=FERRAMENTAS,
+        contas_consultadas=set(),
+        espera=0,
+    )
+
+    assert resultado.status == "error"
+    assert resultado.tool_call_id == "call_erro_2"
+
+def test_executor_identifica_conta_inexistente_no_plano():
+    chamada = {
+        "name": "registrar_lancamento",
+        "args": {
+            "conta_debito": "9.9.9",
+            "conta_credito": "1.1.2",
+            "valor": "2500.00",
+            "historico": "Pagamento do aluguel de novembro de 2026",
+        },
+        "id": "call_erro_3",
+    }
+
+    resultado = executar_com_seguranca(
+        chamada=chamada,
+        ferramentas=FERRAMENTAS,
+        contas_consultadas={"9.9.9", "1.1.2"},
+        espera=0,
+    )
+
+    assert resultado.status == "error"
+    assert resultado.tool_call_id == "call_erro_3"
+    assert "conta" in resultado.content.lower()
+
+def test_executor_repete_erro_transitorio_ate_obter_sucesso():
+    tentativas = {"quantidade": 0}
+
+    @tool("ferramenta_instavel")
+    def ferramenta_instavel(termo: str) -> str:
+        """Simula uma ferramenta com falha temporária."""
+        tentativas["quantidade"] += 1
+
+        if tentativas["quantidade"] <= 2:
+            raise ErroTransitorio("Falha temporária de conexão.")
+
+        return f"Consulta concluída: {termo}"
+
+    chamada = {
+        "name": "ferramenta_instavel",
+        "args": {"termo": "aluguel"},
+        "id": "call_retry_1",
+    }
+
+    resultado = executar_com_seguranca(
+        chamada=chamada,
+        ferramentas={
+            ferramenta_instavel.name: ferramenta_instavel
+        },
+        contas_consultadas=set(),
+        max_tentativas=3,
+        espera=0,
+    )
+
+    assert resultado.status == "success"
+    assert tentativas["quantidade"] == 3
+    assert "Consulta concluída: aluguel" in resultado.content
+
+def test_executor_interrompe_apos_limite_de_erros_transitorios():
+    tentativas = {"quantidade": 0}
+
+    @tool("ferramenta_indisponivel")
+    def ferramenta_indisponivel(termo: str) -> str:
+        """Simula uma ferramenta permanentemente indisponível."""
+        tentativas["quantidade"] += 1
+
+        raise ErroTransitorio("Serviço temporariamente indisponível.")
+
+    chamada = {
+        "name": "ferramenta_indisponivel",
+        "args": {"termo": "aluguel"},
+        "id": "call_retry_2",
+    }
+
+    resultado = executar_com_seguranca(
+        chamada=chamada,
+        ferramentas={
+            ferramenta_indisponivel.name: ferramenta_indisponivel
+        },
+        contas_consultadas=set(),
+        max_tentativas=3,
+        espera=0,
+    )
+
+    assert resultado.status == "error"
+    assert tentativas["quantidade"] == 3
+    assert resultado.tool_call_id == "call_retry_2"

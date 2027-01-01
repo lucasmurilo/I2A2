@@ -2,7 +2,6 @@
 from accounting_agent.agents.planner import gerar_plano
 from accounting_agent.agents.executor import executar_agente
 
-
 def formatar_resultado_execucao(resultado):
     """
     Gera um relatório organizado com o resumo contábil
@@ -163,3 +162,4 @@ def test_executor_com_gemini_real():
     print("Valor do lançamento: OK")
     print("Partidas dobradas: OK")
     print("\nTODAS AS VALIDAÇÕES PASSARAM!")
+
