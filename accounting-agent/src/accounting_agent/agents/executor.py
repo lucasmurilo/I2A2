@@ -39,6 +39,7 @@ Sua responsabilidade é executar o plano de operação contábil recebido.
    da ferramenta registrar_lancamento.
 10. Depois de um registro confirmado, apresente o resultado
     contábil de forma clara.
+11. Registre somente uma vez cada operação solicitada.
 
 ### SEGURANÇA
 
@@ -254,13 +255,36 @@ def executar_agente(
             )
 
             mensagens.append(observacao)
-            eventos.append(observacao.content)
+
+            eventos.append({
+                "iteracao": iteracao,
+                "ferramenta": chamada["name"],
+                "status": "error",
+                "resultado": observacao.content,
+            })
+
             houve_erro = True
 
         chamadas = resposta_modelo.tool_calls
 
-        # Sem chamadas: o modelo está tentando finalizar.
+        # Sem chamadas válidas: finalizar ou tratar o erro.
         if not chamadas:
+
+            if houve_erro:
+                erros_seguidos += 1
+
+                if erros_seguidos >= max_erros:
+                    return {
+                        "status": "interrompido",
+                        "motivo": "erros_repetidos",
+                        "voltas": iteracao,
+                        "lancamento": lancamento_registrado,
+                        "eventos": eventos,
+                        "mensagens": mensagens,
+                    }
+
+                continue
+
             if lancamento_registrado is not None:
                 return {
                     "status": "concluido",
@@ -282,61 +306,117 @@ def executar_agente(
                 "mensagens": mensagens,
             }
 
-        # Executar as chamadas solicitadas pelo modelo.
-        for chamada in chamadas:
-            observacao = executar_com_seguranca(
-                chamada=chamada,
-                ferramentas=ferramentas,
-                contas_consultadas=contas_consultadas,
-                max_tentativas=max_tentativas,
-                espera=espera,
-            )
+        # Garantir somente uma chamada de ferramenta por iteração.
+        if len(chamadas) > 1:
 
-            mensagens.append(observacao)
-            eventos.append({
-                "iteracao": iteracao,
-                "ferramenta": chamada["name"],
-                "argumentos": chamada["args"],
-                "status": observacao.status,
-                "resultado": observacao.content,
-            })
+            for chamada in chamadas:
 
-            if observacao.status == "error":
-                houve_erro = True
-                continue
+                observacao = criar_mensagem_erro(
+                    chamada,
+                    "Execução de múltiplas ferramentas na mesma "
+                    "iteração não permitida. "
+                    "Solicite uma ferramenta por vez.",
+                )
 
-            # Guardar os códigos retornados pela consulta.
-            if chamada["name"] == "consultar_plano_de_contas":
-                try:
-                    contas = json.loads(observacao.content)
+                mensagens.append(observacao)
 
-                    for conta in contas:
-                        contas_consultadas.add(conta["code"])
+                eventos.append({
+                    "iteracao": iteracao,
+                    "ferramenta": chamada["name"],
+                    "argumentos": chamada["args"],
+                    "status": "error",
+                    "resultado": observacao.content,
+                })
 
-                except (json.JSONDecodeError, TypeError, KeyError):
+            houve_erro = True
+
+        else:
+
+            # Executar a única chamada solicitada pelo modelo.
+            for chamada in chamadas:
+
+                # PROTEÇÃO CONTRA LANÇAMENTOS DUPLICADOS.
+                # Se já existe um lançamento confirmado, não permitir
+                # uma segunda execução da ferramenta de registro.
+                if (
+                    chamada["name"] == "registrar_lancamento"
+                    and lancamento_registrado is not None
+                ):
+                    observacao = criar_mensagem_erro(
+                        chamada,
+                        "Um lançamento já foi confirmado nesta execução. "
+                        "Não é permitido registrar a mesma operação "
+                        "novamente.",
+                    )
+
+                    mensagens.append(observacao)
+
+                    eventos.append({
+                        "iteracao": iteracao,
+                        "ferramenta": chamada["name"],
+                        "argumentos": chamada["args"],
+                        "status": "error",
+                        "resultado": observacao.content,
+                    })
+
                     houve_erro = True
+                    continue
 
-            # Confirmar o registro a partir do retorno da ferramenta.
-            elif chamada["name"] == "registrar_lancamento":
-                try:
-                    resultado = json.loads(observacao.content)
+                observacao = executar_com_seguranca(
+                    chamada=chamada,
+                    ferramentas=ferramentas,
+                    contas_consultadas=contas_consultadas,
+                    max_tentativas=max_tentativas,
+                    espera=espera,
+                )
 
-                    if (
-                        resultado.get("status") == "registrado"
-                        and resultado.get("validacao", {}).get(
-                            "contas_existentes"
-                        )
-                        and resultado.get("validacao", {}).get(
-                            "partidas_dobradas"
-                        )
-                    ):
-                        lancamento_registrado = resultado
-                    else:
+                mensagens.append(observacao)
+
+                eventos.append({
+                    "iteracao": iteracao,
+                    "ferramenta": chamada["name"],
+                    "argumentos": chamada["args"],
+                    "status": observacao.status,
+                    "resultado": observacao.content,
+                })
+
+                if observacao.status == "error":
+                    houve_erro = True
+                    continue
+
+                # Guardar os códigos retornados pela consulta.
+                if chamada["name"] == "consultar_plano_de_contas":
+                    try:
+                        contas = json.loads(observacao.content)
+
+                        for conta in contas:
+                            contas_consultadas.add(conta["code"])
+
+                    except (json.JSONDecodeError, TypeError, KeyError):
                         houve_erro = True
 
-                except (json.JSONDecodeError, AttributeError):
-                    houve_erro = True
+                # Confirmar o registro a partir do retorno da ferramenta.
+                elif chamada["name"] == "registrar_lancamento":
+                    try:
+                        resultado = json.loads(observacao.content)
 
+                        if (
+                            resultado.get("status") == "registrado"
+                            and resultado.get("validacao", {}).get(
+                                "contas_existentes"
+                            )
+                            and resultado.get("validacao", {}).get(
+                                "partidas_dobradas"
+                            )
+                        ):
+                            lancamento_registrado = resultado
+                        else:
+                            houve_erro = True
+
+                    except (json.JSONDecodeError, AttributeError):
+                        houve_erro = True
+
+        # Atualizar contador de erros consecutivos.
         erros_seguidos = erros_seguidos + 1 if houve_erro else 0
 
         if erros_seguidos >= max_erros:

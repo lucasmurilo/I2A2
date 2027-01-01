@@ -1,4 +1,6 @@
 
+import json
+
 from langchain_core.messages import AIMessage
 from langchain_core.tools import tool
 
@@ -11,6 +13,7 @@ from accounting_agent.tools.langchain_tools import (
     FERRAMENTAS,
     ErroTransitorio,
 )
+
 
 class ModeloSimulado:
     """Modelo de teste que devolve respostas previamente definidas."""
@@ -61,7 +64,9 @@ def test_executor_consulta_contas_e_registra_lancamento():
                     "conta_debito": "4.1.2",
                     "conta_credito": "1.1.2",
                     "valor": "2500.00",
-                    "historico": "Pagamento do aluguel de novembro de 2026",
+                    "historico": (
+                        "Pagamento do aluguel de novembro de 2026"
+                    ),
                 },
                 "id": "call_3",
             }],
@@ -120,6 +125,7 @@ def test_executor_impede_registro_sem_consultar_contas():
         resultado["eventos"][0]["resultado"]
     )
 
+
 def test_executor_identifica_ferramenta_inexistente():
     chamada = {
         "name": "ferramenta_inexistente",
@@ -135,6 +141,7 @@ def test_executor_identifica_ferramenta_inexistente():
     )
 
     assert resultado.status == "error"
+
 
 def test_executor_identifica_argumentos_invalidos():
     chamada = {
@@ -152,6 +159,7 @@ def test_executor_identifica_argumentos_invalidos():
 
     assert resultado.status == "error"
     assert resultado.tool_call_id == "call_erro_2"
+
 
 def test_executor_identifica_conta_inexistente_no_plano():
     chamada = {
@@ -175,6 +183,7 @@ def test_executor_identifica_conta_inexistente_no_plano():
     assert resultado.status == "error"
     assert resultado.tool_call_id == "call_erro_3"
     assert "conta" in resultado.content.lower()
+
 
 def test_executor_repete_erro_transitorio_ate_obter_sucesso():
     tentativas = {"quantidade": 0}
@@ -208,6 +217,7 @@ def test_executor_repete_erro_transitorio_ate_obter_sucesso():
     assert resultado.status == "success"
     assert tentativas["quantidade"] == 3
     assert "Consulta concluída: aluguel" in resultado.content
+
 
 def test_executor_interrompe_apos_limite_de_erros_transitorios():
     tentativas = {"quantidade": 0}
@@ -317,7 +327,6 @@ def test_executor_interrompe_apos_erros_consecutivos():
 
 def test_executor_recupera_apos_erro_de_ferramenta():
     modelo = ModeloSimulado([
-        # Iteração 1: modelo solicita ferramenta inexistente.
         AIMessage(
             content="",
             tool_calls=[{
@@ -326,8 +335,6 @@ def test_executor_recupera_apos_erro_de_ferramenta():
                 "id": "call_recuperacao_1",
             }],
         ),
-
-        # Iteração 2: modelo corrige e consulta aluguel.
         AIMessage(
             content="",
             tool_calls=[{
@@ -336,8 +343,6 @@ def test_executor_recupera_apos_erro_de_ferramenta():
                 "id": "call_recuperacao_2",
             }],
         ),
-
-        # Iteração 3: consulta conta bancária.
         AIMessage(
             content="",
             tool_calls=[{
@@ -346,8 +351,6 @@ def test_executor_recupera_apos_erro_de_ferramenta():
                 "id": "call_recuperacao_3",
             }],
         ),
-
-        # Iteração 4: registra o lançamento.
         AIMessage(
             content="",
             tool_calls=[{
@@ -363,8 +366,6 @@ def test_executor_recupera_apos_erro_de_ferramenta():
                 "id": "call_recuperacao_4",
             }],
         ),
-
-        # Iteração 5: modelo apresenta resposta final.
         AIMessage(
             content="Lançamento registrado com sucesso."
         ),
@@ -389,11 +390,220 @@ def test_executor_recupera_apos_erro_de_ferramenta():
     assert resultado["lancamento"]["debito"]["codigo"] == "4.1.2"
     assert resultado["lancamento"]["credito"]["codigo"] == "1.1.2"
 
-    # O primeiro evento registra a falha.
     assert resultado["eventos"][0]["status"] == "error"
 
-    # As chamadas seguintes demonstram a recuperação.
     assert all(
         evento["status"] == "success"
         for evento in resultado["eventos"][1:]
     )
+
+
+# ============================================================
+# NOVO TESTE 1: IMPEDIR MÚLTIPLAS FERRAMENTAS NA MESMA ITERAÇÃO
+# ============================================================
+
+def test_executor_impede_multiplas_ferramentas_na_mesma_iteracao():
+    execucoes = {
+        "consulta": 0,
+        "registro": 0,
+    }
+
+    @tool("consultar_plano_de_contas")
+    def consultar(termo: str) -> str:
+        """Ferramenta simulada de consulta."""
+        execucoes["consulta"] += 1
+        return json.dumps([
+            {"code": "4.1.2", "description": "Despesa com aluguel"}
+        ])
+
+    @tool("registrar_lancamento")
+    def registrar(
+        conta_debito: str,
+        conta_credito: str,
+        valor: float,
+        historico: str,
+    ) -> str:
+        """Ferramenta simulada de registro."""
+        execucoes["registro"] += 1
+        return json.dumps({"status": "registrado"})
+
+    ferramentas_teste = {
+        consultar.name: consultar,
+        registrar.name: registrar,
+    }
+
+    modelo = ModeloSimulado([
+        AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": "consultar_plano_de_contas",
+                    "args": {"termo": "aluguel"},
+                    "id": "call_multipla_1",
+                },
+                {
+                    "name": "consultar_plano_de_contas",
+                    "args": {"termo": "bancos"},
+                    "id": "call_multipla_2",
+                },
+            ],
+        ),
+        AIMessage(
+            content="Não foi possível executar as chamadas."
+        ),
+    ])
+
+    resultado = executar_agente(
+        descricao="Pagar aluguel de R$ 2.500,00.",
+        plano=criar_plano(),
+        modelo=modelo,
+        ferramentas=ferramentas_teste,
+        espera=0,
+    )
+
+    # Nenhuma das duas ferramentas pode ser executada.
+    assert execucoes["consulta"] == 0
+    assert execucoes["registro"] == 0
+
+    assert resultado["status"] == "interrompido"
+    assert resultado["motivo"] == "resposta_sem_registro"
+
+    # As duas chamadas rejeitadas devem aparecer no histórico.
+    assert len(resultado["eventos"]) == 2
+
+    assert all(
+        evento["status"] == "error"
+        for evento in resultado["eventos"]
+    )
+
+    assert all(
+        "múltiplas ferramentas" in evento["resultado"].lower()
+        for evento in resultado["eventos"]
+    )
+
+
+# ============================================================
+# NOVO TESTE 2: IMPEDIR LANÇAMENTO DUPLICADO
+# ============================================================
+
+def test_executor_impede_registro_duplicado():
+    execucoes = {"registro": 0}
+
+    @tool("registrar_lancamento")
+    def registrar(
+        conta_debito: str,
+        conta_credito: str,
+        valor: float,
+        historico: str,
+    ) -> str:
+        """Simula o registro de um lançamento contábil."""
+        execucoes["registro"] += 1
+
+        return json.dumps({
+            "status": "registrado",
+            "debito": {
+                "codigo": conta_debito,
+                "descricao": "Despesa com aluguel",
+                "valor": str(valor),
+            },
+            "credito": {
+                "codigo": conta_credito,
+                "descricao": "Bancos conta movimento",
+                "valor": str(valor),
+            },
+            "historico": historico,
+            "validacao": {
+                "contas_existentes": True,
+                "partidas_dobradas": True,
+            },
+        })
+
+    ferramentas_teste = {
+        "consultar_plano_de_contas": (
+            FERRAMENTAS["consultar_plano_de_contas"]
+        ),
+        "registrar_lancamento": registrar,
+    }
+
+    argumentos_registro = {
+        "conta_debito": "4.1.2",
+        "conta_credito": "1.1.2",
+        "valor": "2500.00",
+        "historico": "Pagamento do aluguel de novembro de 2026",
+    }
+
+    modelo = ModeloSimulado([
+        # Iteração 1: consultar aluguel.
+        AIMessage(
+            content="",
+            tool_calls=[{
+                "name": "consultar_plano_de_contas",
+                "args": {"termo": "aluguel"},
+                "id": "call_duplicado_1",
+            }],
+        ),
+
+        # Iteração 2: consultar bancos.
+        AIMessage(
+            content="",
+            tool_calls=[{
+                "name": "consultar_plano_de_contas",
+                "args": {"termo": "bancos"},
+                "id": "call_duplicado_2",
+            }],
+        ),
+
+        # Iteração 3: primeiro registro.
+        AIMessage(
+            content="",
+            tool_calls=[{
+                "name": "registrar_lancamento",
+                "args": argumentos_registro,
+                "id": "call_duplicado_3",
+            }],
+        ),
+
+        # Iteração 4: tentativa de registrar novamente.
+        AIMessage(
+            content="",
+            tool_calls=[{
+                "name": "registrar_lancamento",
+                "args": argumentos_registro,
+                "id": "call_duplicado_4",
+            }],
+        ),
+
+        # Iteração 5: resposta final.
+        AIMessage(
+            content="O lançamento foi registrado."
+        ),
+    ])
+
+    resultado = executar_agente(
+        descricao=(
+            "Paguei o aluguel do escritório referente a novembro "
+            "de 2026, no valor de R$ 2.500,00, por transferência."
+        ),
+        plano=criar_plano(),
+        modelo=modelo,
+        ferramentas=ferramentas_teste,
+        espera=0,
+    )
+
+    # A ferramenta de registro deve ter sido executada somente uma vez.
+    assert execucoes["registro"] == 1
+
+    # O primeiro lançamento deve ser preservado.
+    assert resultado["status"] == "concluido"
+    assert resultado["motivo"] == "lancamento_confirmado"
+    assert resultado["lancamento"]["status"] == "registrado"
+
+    assert resultado["lancamento"]["debito"]["codigo"] == "4.1.2"
+    assert resultado["lancamento"]["credito"]["codigo"] == "1.1.2"
+
+    # O segundo pedido deve ser rejeitado e registrado no histórico.
+    evento_duplicado = resultado["eventos"][-1]
+
+    assert evento_duplicado["ferramenta"] == "registrar_lancamento"
+    assert evento_duplicado["status"] == "error"
+    assert "já foi confirmado" in evento_duplicado["resultado"]

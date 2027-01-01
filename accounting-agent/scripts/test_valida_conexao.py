@@ -6,7 +6,7 @@ config = obter_configuracao()
 llm = ChatGoogleGenerativeAI(
     model=config["model"],
     google_api_key=config["api_key"],
-    temperature=0,
+   # temperature=0,
 )
 
 try:
